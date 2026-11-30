@@ -655,6 +655,7 @@ else:
             if append_df_mapped is not None:
                 cleaned = pd.concat([cleaned, append_df_mapped], ignore_index=True)
 
+            matched_removed = set(master_df[id_col]) & remove_ids
             removed_count = len(master_df) - (len(cleaned) - (len(append_df_mapped) if append_df_mapped is not None else 0)) - client_removed_count
             original_vol = eur(master_df["amount"]) if "amount" in master_df.columns else None
             # Volume of records removed by recon
@@ -664,8 +665,6 @@ else:
             cleaned_master_only = master_df[~master_df[id_col].isin(remove_ids)]
             clean_vol = eur(cleaned_master_only["amount"]) if "amount" in cleaned_master_only.columns else None
             final_vol = eur(cleaned["amount"]) if "amount" in cleaned.columns else None
-
-            matched_removed = set(master_df[id_col]) & remove_ids
 
         # Results
         st.success("✅ Batch cleaned successfully!")
