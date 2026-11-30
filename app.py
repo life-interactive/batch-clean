@@ -2,6 +2,12 @@ import streamlit as st
 import pandas as pd
 import io
 from datetime import datetime
+from reportlab.lib.pagesizes import A4
+from reportlab.lib import colors
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.enums import TA_LEFT, TA_CENTER
 
 # ─── Page Config ──────────────────────────────────────────────────────────────
 
@@ -77,48 +83,164 @@ def fmt_eur(value):
 def fmt_num(value):
     return f"{value:,}"
 
-def make_report_csv(
+def make_report_pdf(
     client_name, tenant_id, master_file_name, recon_file_names,
     original_count, removed_count, clean_count,
-    original_vol, clean_vol, state_counts,
-    wrong_tenant_records, removed_ids,
-    client_removed_count=0, client_remove_col=None
+    original_vol, removed_vol, clean_vol, state_counts,
+    client_removed_count=0,
 ):
-    lines = []
-    lines.append("BatchClean Report")
-    lines.append(f"Generated,{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    lines.append("")
-    lines.append("CLIENT DETAILS")
-    lines.append(f"Client,{client_name}")
-    lines.append(f"Tenant ID,{tenant_id}")
-    lines.append("")
-    lines.append("FILES PROCESSED")
-    lines.append(f"Master file,{master_file_name}")
-    lines.append(f"Reconciliation files ({len(recon_file_names)}),{' | '.join(recon_file_names)}")
-    lines.append("")
-    lines.append("SUMMARY")
-    lines.append(f"Original records,{original_count:,}")
-    lines.append(f"Records removed,{removed_count:,}")
-    lines.append(f"Clean records,{clean_count:,}")
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=A4,
+        leftMargin=20*mm, rightMargin=20*mm,
+        topMargin=18*mm, bottomMargin=18*mm,
+    )
+
+    # ── Colours ──────────────────────────────────────────────────────────────
+    DARK    = colors.HexColor("#1a1a2e")
+    ACCENT  = colors.HexColor("#0f3460")
+    GREEN   = colors.HexColor("#16a34a")
+    RED     = colors.HexColor("#dc2626")
+    GREY_BG = colors.HexColor("#f3f4f6")
+    GREY_LINE = colors.HexColor("#d1d5db")
+    WHITE   = colors.white
+
+    # ── Styles ───────────────────────────────────────────────────────────────
+    base = getSampleStyleSheet()
+
+    def style(name, parent="Normal", **kw):
+        s = ParagraphStyle(name, parent=base[parent], **kw)
+        return s
+
+    s_title    = style("title",    fontSize=20, textColor=WHITE,     leading=26, spaceAfter=0)
+    s_sub      = style("sub",      fontSize=9,  textColor=colors.HexColor("#cbd5e1"), leading=13)
+    s_section  = style("section",  fontSize=10, textColor=ACCENT,    leading=14, spaceBefore=14, spaceAfter=4,
+                        fontName="Helvetica-Bold")
+    s_label    = style("label",    fontSize=9,  textColor=colors.HexColor("#6b7280"), leading=13)
+    s_value    = style("value",    fontSize=9,  textColor=DARK,      leading=13, fontName="Helvetica-Bold")
+    s_note     = style("note",     fontSize=8,  textColor=colors.HexColor("#9ca3af"), leading=11)
+
+    story = []
+
+    # ── Header banner ────────────────────────────────────────────────────────
+    header_data = [[
+        Paragraph("🧹  BatchClean Report", s_title),
+        Paragraph(
+            f"{client_name}<br/>"
+            f"<font size='8' color='#94a3b8'>Generated {datetime.now().strftime('%d %b %Y  %H:%M')}</font>",
+            style("hdr_right", fontSize=10, textColor=WHITE, leading=16, alignment=1)
+        )
+    ]]
+    header_tbl = Table(header_data, colWidths=[110*mm, 60*mm])
+    header_tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,-1), ACCENT),
+        ("VALIGN",     (0,0), (-1,-1), "MIDDLE"),
+        ("LEFTPADDING",(0,0), (-1,-1), 6*mm),
+        ("RIGHTPADDING",(0,0),(-1,-1), 4*mm),
+        ("TOPPADDING", (0,0), (-1,-1), 5*mm),
+        ("BOTTOMPADDING",(0,0),(-1,-1), 5*mm),
+        ("ROUNDEDCORNERS", [3]),
+    ]))
+    story.append(header_tbl)
+    story.append(Spacer(1, 6*mm))
+
+    # ── Helper: two-col label/value rows ─────────────────────────────────────
+    def kv_table(rows, col_w=(80*mm, 90*mm)):
+        data = [[Paragraph(lbl, s_label), Paragraph(val, s_value)] for lbl, val in rows]
+        t = Table(data, colWidths=col_w)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0,0), (-1,-1), GREY_BG),
+            ("ROWBACKGROUNDS", (0,0), (-1,-1), [WHITE, GREY_BG]),
+            ("LEFTPADDING",  (0,0), (-1,-1), 4*mm),
+            ("RIGHTPADDING", (0,0), (-1,-1), 4*mm),
+            ("TOPPADDING",   (0,0), (-1,-1), 2.5*mm),
+            ("BOTTOMPADDING",(0,0), (-1,-1), 2.5*mm),
+            ("LINEBELOW", (0,-1), (-1,-1), 0.5, GREY_LINE),
+            ("ROUNDEDCORNERS", [2]),
+        ]))
+        return t
+
+    # ── SUMMARY ──────────────────────────────────────────────────────────────
+    story.append(Paragraph("SUMMARY", s_section))
+    story.append(HRFlowable(width="100%", thickness=1, color=ACCENT, spaceAfter=3*mm))
+
+    # Big three metrics as a 3-col highlight table
+    def metric_cell(label, value, colour):
+        return [
+            Paragraph(f"<font color='#{colour[1:]}'>{value}</font>",
+                      style(f"mv_{colour}", fontSize=18, fontName="Helvetica-Bold",
+                            textColor=colors.HexColor(colour), alignment=TA_CENTER, leading=22)),
+            Paragraph(label, style(f"ml_{colour}", fontSize=8, textColor=colors.HexColor("#6b7280"),
+                                   alignment=TA_CENTER)),
+        ]
+
+    metrics = Table(
+        [[
+            Paragraph(fmt_num(original_count),
+                      style("m1", fontSize=22, fontName="Helvetica-Bold", textColor=DARK, alignment=TA_CENTER, leading=26)),
+            Paragraph(fmt_num(removed_count),
+                      style("m2", fontSize=22, fontName="Helvetica-Bold", textColor=RED,  alignment=TA_CENTER, leading=26)),
+            Paragraph(fmt_num(clean_count),
+                      style("m3", fontSize=22, fontName="Helvetica-Bold", textColor=GREEN,alignment=TA_CENTER, leading=26)),
+         ],
+         [
+            Paragraph("Original Records", style("ml1", fontSize=8, textColor=colors.HexColor("#6b7280"), alignment=TA_CENTER)),
+            Paragraph("Records Removed",  style("ml2", fontSize=8, textColor=colors.HexColor("#6b7280"), alignment=TA_CENTER)),
+            Paragraph("Clean Records",    style("ml3", fontSize=8, textColor=colors.HexColor("#6b7280"), alignment=TA_CENTER)),
+         ]],
+        colWidths=[56*mm, 56*mm, 56*mm],
+    )
+    metrics.setStyle(TableStyle([
+        ("BACKGROUND",   (0,0), (0,-1), colors.HexColor("#f8fafc")),
+        ("BACKGROUND",   (1,0), (1,-1), colors.HexColor("#fef2f2")),
+        ("BACKGROUND",   (2,0), (2,-1), colors.HexColor("#f0fdf4")),
+        ("ALIGN",        (0,0), (-1,-1), "CENTER"),
+        ("VALIGN",       (0,0), (-1,-1), "MIDDLE"),
+        ("TOPPADDING",   (0,0), (-1,-1), 4*mm),
+        ("BOTTOMPADDING",(0,0), (-1,-1), 3*mm),
+        ("LINEAFTER",    (0,0), (1,-1), 0.5, GREY_LINE),
+        ("BOX",          (0,0), (-1,-1), 0.5, GREY_LINE),
+    ]))
+    story.append(metrics)
+    story.append(Spacer(1, 4*mm))
+
+    # Volume rows
+    vol_rows = []
     if original_vol is not None:
-        lines.append(f"Original volume,{fmt_eur(original_vol)}")
+        vol_rows.append(("Original Volume", fmt_eur(original_vol)))
+    if removed_vol is not None:
+        vol_rows.append(("Removed Volume",  fmt_eur(removed_vol)))
     if clean_vol is not None:
-        lines.append(f"Clean volume,{fmt_eur(clean_vol)}")
-    if wrong_tenant_records > 0:
-        lines.append(f"Recon records excluded (wrong tenant),{wrong_tenant_records:,}")
+        vol_rows.append(("Clean Volume",    fmt_eur(clean_vol)))
+    if vol_rows:
+        story.append(kv_table(vol_rows))
+        story.append(Spacer(1, 5*mm))
+
+    # ── CLIENT REMOVE LIST ───────────────────────────────────────────────────
     if client_removed_count > 0:
-        lines.append(f"Removed by client list,{client_removed_count:,}")
-        lines.append(f"Client list matched on,{client_remove_col}")
-    lines.append("")
-    lines.append("REMOVED BY STATE")
-    for state, count in state_counts.items():
-        lines.append(f"{state},{count:,}")
-    lines.append("")
-    lines.append("REMOVED PAYMENT IDs")
-    lines.append("paymentId")
-    for rid in sorted(removed_ids):
-        lines.append(rid)
-    return "\n".join(lines).encode("utf-8")
+        story.append(Paragraph("REMOVED BY CLIENT LIST", s_section))
+        story.append(HRFlowable(width="100%", thickness=1, color=ACCENT, spaceAfter=3*mm))
+        story.append(kv_table([("Records removed on client request", fmt_num(client_removed_count))]))
+        story.append(Spacer(1, 5*mm))
+
+    # ── REMOVED BY STATE ─────────────────────────────────────────────────────
+    story.append(Paragraph("REMOVED BY STATE", s_section))
+    story.append(HRFlowable(width="100%", thickness=1, color=ACCENT, spaceAfter=3*mm))
+    state_rows = [(state, fmt_num(count)) for state, count in state_counts.items()]
+    if state_rows:
+        story.append(kv_table(state_rows))
+
+    # ── Footer ───────────────────────────────────────────────────────────────
+    story.append(Spacer(1, 8*mm))
+    story.append(HRFlowable(width="100%", thickness=0.5, color=GREY_LINE))
+    story.append(Spacer(1, 2*mm))
+    story.append(Paragraph(
+        f"BatchClean · Paygix · {master_file_name}",
+        style("footer", fontSize=7, textColor=colors.HexColor("#9ca3af"), alignment=TA_CENTER)
+    ))
+
+    doc.build(story)
+    return buf.getvalue()
 
 
 def find_best_match_col(remove_df_cols, master_cols):
@@ -334,27 +456,18 @@ if recon_files:
             wrong_tenants = [t for t in all_tenants if t != expected and t != "nan"]
 
             if wrong_tenants:
-                st.error(
-                    f"🚫 **Wrong reconciliation files detected!**\n\n"
-                    f"These tenant IDs are present but do NOT match **{client_name}**:\n\n"
-                    + "\n".join([f"- `{t}`" for t in wrong_tenants])
-                    + f"\n\nExpected: `{expected}`\n\n"
-                    f"Records from wrong tenants will be **excluded** automatically."
+                st.info(
+                    f"ℹ️ Recon files contain records from multiple tenants — this is normal for shared recon files. "
+                    f"Matching will be done by payment ID only (tenant filter not applied)."
                 )
             else:
-                st.success(f"✔ All recon files match tenant ID for {client_name}")
-
-            recon_df = recon_all[recon_all[tenant_col] == expected].copy()
-            wrong_tenant_records = len(recon_all) - len(recon_df)
-            correct_tenant_records = len(recon_df)
-
-            col1, col2 = st.columns(2)
-            col1.metric("Matching tenant records", fmt_num(correct_tenant_records))
-            if wrong_tenant_records > 0:
-                col2.metric("Excluded (wrong tenant)", fmt_num(wrong_tenant_records), delta_color="inverse")
+                st.success(f"✔ All recon records match tenant ID for {client_name}")
         else:
-            st.warning(f"Column `{tenant_col}` not found — skipping tenant validation.")
-            recon_df = recon_all
+            st.info("ℹ️ No tenant ID column found in recon files — matching by payment ID only.")
+
+        # Always use all recon records — match by paymentId, not tenantId
+        recon_df = recon_all
+        wrong_tenant_records = 0
 
         recon_ok = True
 
@@ -544,6 +657,9 @@ else:
 
             removed_count = len(master_df) - (len(cleaned) - (len(append_df_mapped) if append_df_mapped is not None else 0)) - client_removed_count
             original_vol = eur(master_df["amount"]) if "amount" in master_df.columns else None
+            # Volume of records removed by recon
+            removed_by_recon = master_df[master_df[id_col].isin(matched_removed)]
+            removed_vol = eur(removed_by_recon["amount"]) if "amount" in removed_by_recon.columns else None
             # Volume of cleaned master only (before append)
             cleaned_master_only = master_df[~master_df[id_col].isin(remove_ids)]
             clean_vol = eur(cleaned_master_only["amount"]) if "amount" in cleaned_master_only.columns else None
@@ -625,10 +741,10 @@ else:
             use_container_width=True,
         )
 
-        # Report CSV
-        report_filename = f"{safe_name}_report_{timestamp}.csv"
+        # Report PDF
+        report_filename = f"{safe_name}_report_{timestamp}.pdf"
         recon_names = [f.name for f in recon_files] if recon_files else []
-        report_bytes = make_report_csv(
+        report_bytes = make_report_pdf(
             client_name=client_name,
             tenant_id=cfg["tenant_id"],
             master_file_name=master_file.name,
@@ -637,18 +753,16 @@ else:
             removed_count=removed_count,
             clean_count=base_clean_count,
             original_vol=original_vol,
+            removed_vol=removed_vol,
             clean_vol=clean_vol,
             state_counts=state_counts,
-            wrong_tenant_records=wrong_tenant_records,
-            removed_ids=matched_removed,
             client_removed_count=client_removed_count,
-            client_remove_col=client_remove_col_master,
         )
         col_b.download_button(
-            label="📄 Download Report",
+            label="📄 Download Report (PDF)",
             data=report_bytes,
             file_name=report_filename,
-            mime="text/csv",
+            mime="application/pdf",
             use_container_width=True,
         )
 
