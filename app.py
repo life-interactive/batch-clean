@@ -88,6 +88,7 @@ def make_report_pdf(
     original_count, removed_count, clean_count,
     original_vol, removed_vol, clean_vol, state_counts,
     client_removed_count=0,
+    appended_count=0, appended_vol=None,
 ):
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -214,6 +215,16 @@ def make_report_pdf(
         vol_rows.append(("Clean Volume",    fmt_eur(clean_vol)))
     if vol_rows:
         story.append(kv_table(vol_rows))
+        story.append(Spacer(1, 5*mm))
+
+    # ── APPENDED RECORDS ─────────────────────────────────────────────────────
+    if appended_count > 0:
+        story.append(Paragraph("APPENDED RECORDS", s_section))
+        story.append(HRFlowable(width="100%", thickness=1, color=ACCENT, spaceAfter=3*mm))
+        app_rows = [("New records appended", fmt_num(appended_count))]
+        if appended_vol is not None:
+            app_rows.append(("Appended Volume", fmt_eur(appended_vol)))
+        story.append(kv_table(app_rows))
         story.append(Spacer(1, 5*mm))
 
     # ── CLIENT REMOVE LIST ───────────────────────────────────────────────────
@@ -756,6 +767,8 @@ else:
             clean_vol=clean_vol,
             state_counts=state_counts,
             client_removed_count=client_removed_count,
+            appended_count=len(append_df_mapped) if append_df_mapped is not None else 0,
+            appended_vol=eur(append_df_mapped["amount"]) if append_df_mapped is not None and "amount" in append_df_mapped.columns else None,
         )
         col_b.download_button(
             label="📄 Download Report (PDF)",
