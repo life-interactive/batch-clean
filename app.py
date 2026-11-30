@@ -81,7 +81,8 @@ def make_report_csv(
     client_name, tenant_id, master_file_name, recon_file_names,
     original_count, removed_count, clean_count,
     original_vol, clean_vol, state_counts,
-    wrong_tenant_records, removed_ids
+    wrong_tenant_records, removed_ids,
+    client_removed_count=0, client_remove_col=None
 ):
     lines = []
     lines.append("BatchClean Report")
@@ -105,6 +106,9 @@ def make_report_csv(
         lines.append(f"Clean volume,{fmt_eur(clean_vol)}")
     if wrong_tenant_records > 0:
         lines.append(f"Recon records excluded (wrong tenant),{wrong_tenant_records:,}")
+    if client_removed_count > 0:
+        lines.append(f"Removed by client list,{client_removed_count:,}")
+        lines.append(f"Client list matched on,{client_remove_col}")
     lines.append("")
     lines.append("REMOVED BY STATE")
     for state, count in state_counts.items():
@@ -115,6 +119,55 @@ def make_report_csv(
     for rid in sorted(removed_ids):
         lines.append(rid)
     return "\n".join(lines).encode("utf-8")
+
+
+def find_best_match_col(remove_df_cols, master_cols):
+    """
+    Given columns in the client remove-list file and the master file,
+    suggest the best column pair to match on.
+    Returns list of (remove_col, master_col, label) tuples.
+    """
+    master_lower = {c.lower().strip(): c for c in master_cols}
+    suggestions = []
+    seen = set()
+
+    # Direct name matches first
+    for rc in remove_df_cols:
+        rl = rc.lower().strip()
+        if rl in master_lower:
+            mc = master_lower[rl]
+            key = (rc, mc)
+            if key not in seen:
+                suggestions.append((rc, mc, f"{rc} → {mc} (exact match)"))
+                seen.add(key)
+
+    # Common synonym pairs
+    synonyms = [
+        (["paymentid", "payment_id", "payment id", "transaction id", "transactionid", "id", "ref", "reference"],
+         ["paymentid"]),
+        (["mandateid", "mandate_id", "mandate id", "mandate", "sepa mandate"],
+         ["mandateid"]),
+        (["iban"],
+         ["iban"]),
+        (["order_no", "order no", "orderno", "order number", "bestellnummer"],
+         ["paymentid", "mandateid"]),
+        (["email", "emailaddress", "e-mail", "mail"],
+         ["emailaddress"]),
+        (["name", "fullname", "full name", "kunde", "customer"],
+         ["lastname", "firstname"]),
+    ]
+    for src_syns, tgt_syns in synonyms:
+        for rc in remove_df_cols:
+            if rc.lower().strip() in src_syns:
+                for ts in tgt_syns:
+                    if ts in master_lower:
+                        mc = master_lower[ts]
+                        key = (rc, mc)
+                        if key not in seen:
+                            suggestions.append((rc, mc, f"{rc} → {mc} (synonym match)"))
+                            seen.add(key)
+
+    return suggestions
 
 
 def normalize_append_file(raw_df, cfg):
@@ -352,8 +405,98 @@ if append_file:
 
 st.divider()
 
-# Step 5: Process
-st.subheader("Step 5 — Clean & Download")
+# Step 5 (optional): Client remove list
+st.subheader("Step 5 — Client Remove List (Optional)")
+st.caption(
+    "Upload a list sent by the client of people who cancelled directly. "
+    "Any format is fine — you choose which column to match against the master batch."
+)
+
+client_remove_file = st.file_uploader(
+    "Client remove list (optional)", type=["csv", "xlsx", "xls"], key="client_remove",
+    label_visibility="collapsed"
+)
+
+client_remove_ids = set()
+client_remove_col_master = None
+client_remove_count_matched = 0
+client_remove_df = None
+
+if client_remove_file and master_df is not None:
+    try:
+        fname = client_remove_file.name.lower()
+        if fname.endswith(".xlsx") or fname.endswith(".xls"):
+            client_remove_df = pd.read_excel(client_remove_file, dtype=str)
+        else:
+            client_remove_df = read_uploaded_csv(client_remove_file)
+
+        client_remove_df = client_remove_df.dropna(how="all")
+        st.write(f"**{fmt_num(len(client_remove_df))} rows in client remove list**")
+        st.write(f"Columns found: {', '.join([f'`{c}`' for c in client_remove_df.columns])}")
+
+        # Auto-suggest match columns
+        suggestions = find_best_match_col(list(client_remove_df.columns), list(master_df.columns))
+
+        # Build selectbox options: suggested first, then all combos
+        all_remove_cols = list(client_remove_df.columns)
+        all_master_cols = list(master_df.columns)
+
+        st.markdown("**Match column in remove list →**")
+        col_a, col_b = st.columns(2)
+
+        # Pre-select best suggestion if available
+        default_rc = suggestions[0][0] if suggestions else all_remove_cols[0]
+        default_mc = suggestions[0][1] if suggestions else all_master_cols[0]
+
+        remove_list_col = col_a.selectbox(
+            "Column in client remove list",
+            all_remove_cols,
+            index=all_remove_cols.index(default_rc) if default_rc in all_remove_cols else 0,
+            key="remove_list_col"
+        )
+        master_match_col = col_b.selectbox(
+            "Match against column in master",
+            all_master_cols,
+            index=all_master_cols.index(default_mc) if default_mc in all_master_cols else 0,
+            key="master_match_col"
+        )
+
+        if suggestions:
+            st.caption(f"💡 Auto-suggested: **{suggestions[0][2]}**")
+
+        # Preview match
+        remove_vals = set(
+            client_remove_df[remove_list_col].dropna().astype(str).str.strip()
+        )
+        master_vals = set(
+            master_df[master_match_col].dropna().astype(str).str.strip()
+        )
+        matched_preview = remove_vals & master_vals
+
+        col1, col2 = st.columns(2)
+        col1.metric("Values in remove list", fmt_num(len(remove_vals)))
+        col2.metric("Matched in master", fmt_num(len(matched_preview)),
+                    delta=f"-{len(matched_preview)}" if matched_preview else None,
+                    delta_color="inverse")
+
+        if not matched_preview:
+            st.warning("⚠️ No matches found — check that you selected the right columns.")
+        else:
+            st.success(f"✔ {fmt_num(len(matched_preview))} records will be removed using this list")
+            client_remove_ids = remove_vals
+            client_remove_col_master = master_match_col
+            client_remove_count_matched = len(matched_preview)
+
+    except Exception as e:
+        st.error(f"Could not read client remove list: {e}")
+
+elif client_remove_file and master_df is None:
+    st.warning("Upload the master batch file first (Step 2) before the client remove list.")
+
+st.divider()
+
+# Step 6: Process
+st.subheader("Step 6 — Clean & Download")
 
 process_ready = master_ok and recon_ok and master_df is not None and recon_df is not None
 
@@ -387,11 +530,19 @@ else:
             master_df[id_col] = master_df[id_col].astype(str).str.strip()
             cleaned = master_df[~master_df[id_col].isin(remove_ids)].copy()
 
+            # Apply client remove list if provided
+            client_removed_count = 0
+            if client_remove_ids and client_remove_col_master:
+                before = len(cleaned)
+                cleaned[client_remove_col_master] = cleaned[client_remove_col_master].astype(str).str.strip()
+                cleaned = cleaned[~cleaned[client_remove_col_master].isin(client_remove_ids)].copy()
+                client_removed_count = before - len(cleaned)
+
             # Append new records if provided
             if append_df_mapped is not None:
                 cleaned = pd.concat([cleaned, append_df_mapped], ignore_index=True)
 
-            removed_count = len(master_df) - (len(cleaned) - (len(append_df_mapped) if append_df_mapped is not None else 0))
+            removed_count = len(master_df) - (len(cleaned) - (len(append_df_mapped) if append_df_mapped is not None else 0)) - client_removed_count
             original_vol = eur(master_df["amount"]) if "amount" in master_df.columns else None
             # Volume of cleaned master only (before append)
             cleaned_master_only = master_df[~master_df[id_col].isin(remove_ids)]
@@ -422,9 +573,13 @@ else:
             else:
                 col2b.metric("Clean Volume", fmt_eur(clean_vol))
 
-        st.markdown("**Removed by state:**")
+        st.markdown("**Removed by state (reconciliation):**")
         for state, count in state_counts.items():
             st.write(f"- `{state}`: {fmt_num(count)} records")
+
+        if client_removed_count > 0:
+            st.markdown(f"**Removed by client list:** {fmt_num(client_removed_count)} records "
+                        f"(matched on `{client_remove_col_master}`)")
 
         if wrong_tenant_records > 0:
             st.warning(
@@ -436,13 +591,33 @@ else:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe_name = client_name.lower().replace(" ", "_").replace("(", "").replace(")", "")
 
+        # Build removed records dataframe
+        recon_removed_df = master_df[master_df[id_col].isin(matched_removed)].copy()
+        recon_removed_df["_removed_reason"] = recon_removed_df[id_col].map(
+            lambda pid: next(
+                (state for state in states_to_remove
+                 if pid in set(recon_df[recon_df[state_col] == state][id_col].astype(str).str.strip())),
+                "recon"
+            )
+        )
+
+        client_removed_df = pd.DataFrame()
+        if client_remove_ids and client_remove_col_master:
+            client_removed_df = master_df[
+                master_df[client_remove_col_master].astype(str).str.strip().isin(client_remove_ids)
+                & ~master_df[id_col].isin(matched_removed)  # avoid double-counting
+            ].copy()
+            client_removed_df["_removed_reason"] = "client_request"
+
+        all_removed_df = pd.concat([recon_removed_df, client_removed_df], ignore_index=True)
+
         col_a, col_b = st.columns(2)
 
         # Cleaned CSV
         out_filename = f"{safe_name}_cleaned_{timestamp}.csv"
         csv_bytes = cleaned.to_csv(index=False).encode("utf-8")
         col_a.download_button(
-            label=f"⬇️ Download Cleaned CSV",
+            label="⬇️ Download Cleaned CSV",
             data=csv_bytes,
             file_name=out_filename,
             mime="text/csv",
@@ -466,14 +641,32 @@ else:
             state_counts=state_counts,
             wrong_tenant_records=wrong_tenant_records,
             removed_ids=matched_removed,
+            client_removed_count=client_removed_count,
+            client_remove_col=client_remove_col_master,
         )
         col_b.download_button(
-            label=f"📄 Download Report",
+            label="📄 Download Report",
             data=report_bytes,
             file_name=report_filename,
             mime="text/csv",
             use_container_width=True,
         )
+
+        # Removed records CSV (full rows from master)
+        if len(all_removed_df) > 0:
+            removed_filename = f"{safe_name}_removed_{timestamp}.csv"
+            removed_bytes = all_removed_df.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label=f"🗑️ Download Removed Records ({fmt_num(len(all_removed_df))} rows)",
+                data=removed_bytes,
+                file_name=removed_filename,
+                mime="text/csv",
+                use_container_width=True,
+            )
+            st.caption(
+                "Removed records file contains the full original rows with an extra "
+                "`_removed_reason` column (`chargedBack`, `failed`, or `client_request`)."
+            )
 
         st.caption(
             f"Cleaned: `{out_filename}` — {fmt_num(len(cleaned))} records"
