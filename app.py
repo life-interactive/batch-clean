@@ -13,6 +13,13 @@ st.set_page_config(
 
 # ─── Client Config ────────────────────────────────────────────────────────────
 
+SH_COLUMNS = [
+    "mandateId", "paymentId", "gateway", "iban", "bic", "amount",
+    "currencyCode", "softDescriptor", "firstName", "lastName",
+    "streetName", "houseNumber", "postalCode", "city", "countryCode",
+    "remoteIp", "emailAddress", "scottyTenantId",
+]
+
 CLIENTS = {
     "All-in-One (Tenant 1)": {
         "tenant_id": "df735cc463407c7e4b32dc368387880b",
@@ -52,7 +59,6 @@ CLIENTS = {
 
 def read_uploaded_csv(uploaded_file):
     content = uploaded_file.read()
-    # Try comma first, then semicolon
     for sep in [",", ";"]:
         try:
             df = pd.read_csv(io.BytesIO(content), dtype=str, sep=sep, on_bad_lines="skip")
@@ -71,10 +77,103 @@ def fmt_eur(value):
 def fmt_num(value):
     return f"{value:,}"
 
+def make_report_csv(
+    client_name, tenant_id, master_file_name, recon_file_names,
+    original_count, removed_count, clean_count,
+    original_vol, clean_vol, state_counts,
+    wrong_tenant_records, removed_ids
+):
+    lines = []
+    lines.append("BatchClean Report")
+    lines.append(f"Generated,{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append("")
+    lines.append("CLIENT DETAILS")
+    lines.append(f"Client,{client_name}")
+    lines.append(f"Tenant ID,{tenant_id}")
+    lines.append("")
+    lines.append("FILES PROCESSED")
+    lines.append(f"Master file,{master_file_name}")
+    lines.append(f"Reconciliation files ({len(recon_file_names)}),{' | '.join(recon_file_names)}")
+    lines.append("")
+    lines.append("SUMMARY")
+    lines.append(f"Original records,{original_count:,}")
+    lines.append(f"Records removed,{removed_count:,}")
+    lines.append(f"Clean records,{clean_count:,}")
+    if original_vol is not None:
+        lines.append(f"Original volume,{fmt_eur(original_vol)}")
+    if clean_vol is not None:
+        lines.append(f"Clean volume,{fmt_eur(clean_vol)}")
+    if wrong_tenant_records > 0:
+        lines.append(f"Recon records excluded (wrong tenant),{wrong_tenant_records:,}")
+    lines.append("")
+    lines.append("REMOVED BY STATE")
+    for state, count in state_counts.items():
+        lines.append(f"{state},{count:,}")
+    lines.append("")
+    lines.append("REMOVED PAYMENT IDs")
+    lines.append("paymentId")
+    for rid in sorted(removed_ids):
+        lines.append(rid)
+    return "\n".join(lines).encode("utf-8")
+
+
+def normalize_append_file(raw_df, cfg):
+    """
+    Try to map columns from an incoming client file to the standard SH Financial
+    18-column format. Returns (mapped_df, warnings_list).
+    """
+    warnings = []
+    out = pd.DataFrame()
+
+    cols_lower = {c.lower().strip(): c for c in raw_df.columns}
+
+    def find_col(*candidates):
+        for c in candidates:
+            if c.lower() in cols_lower:
+                return cols_lower[c.lower()]
+        return None
+
+    # Mapping: target → list of possible source names (case-insensitive)
+    mapping = {
+        "mandateId":      ["mandateid", "mandate_id", "mandate id", "sepa mandate", "mandatereference"],
+        "paymentId":      ["paymentid", "payment_id", "payment id", "transaction id", "transactionid", "id"],
+        "iban":           ["iban"],
+        "bic":            ["bic", "swift", "bic/swift"],
+        "amount":         ["amount", "betrag", "cents", "amount (cents)"],
+        "currencyCode":   ["currencycode", "currency", "currency code", "währung"],
+        "softDescriptor": ["softdescriptor", "soft descriptor", "descriptor", "description", "verwendungszweck", "reference"],
+        "firstName":      ["firstname", "first name", "vorname", "givenname", "given name"],
+        "lastName":       ["lastname", "last name", "nachname", "familyname", "family name", "name"],
+        "streetName":     ["streetname", "street name", "street", "strasse", "straße", "address"],
+        "houseNumber":    ["housenumber", "house number", "hausnummer", "house no", "no"],
+        "postalCode":     ["postalcode", "postal code", "zip", "plz", "postcode", "zipcode"],
+        "city":           ["city", "stadt", "town", "ort"],
+        "countryCode":    ["countrycode", "country code", "country", "land"],
+        "remoteIp":       ["remoteip", "remote ip", "ip", "ip address"],
+        "emailAddress":   ["emailaddress", "email address", "email", "e-mail", "mail"],
+    }
+
+    for target, candidates in mapping.items():
+        src = find_col(*candidates)
+        if src:
+            out[target] = raw_df[src].astype(str).str.strip()
+        else:
+            out[target] = ""
+            warnings.append(f"Column `{target}` not found — left blank")
+
+    # Always overwrite gateway and tenantId with correct values
+    out["gateway"] = cfg["gateway"]
+    out["scottyTenantId"] = cfg["tenant_id"]
+
+    # Reorder to standard
+    out = out[SH_COLUMNS]
+    return out, warnings
+
+
 # ─── UI ───────────────────────────────────────────────────────────────────────
 
 st.title("🧹 BatchClean")
-st.markdown("Clean payment batch files by removing chargedBack and failed records.")
+st.markdown("Clean payment batch files by removing `chargedBack` and `failed` records.")
 st.divider()
 
 # Step 1: Client selection
@@ -113,7 +212,6 @@ if master_file:
         else:
             master_df[id_col] = master_df[id_col].astype(str).str.strip()
 
-            # Tenant check
             tenant_warnings = []
             if tenant_col in master_df.columns:
                 master_tenants = master_df[tenant_col].dropna().str.strip().unique().tolist()
@@ -134,7 +232,7 @@ if master_file:
                 for w in tenant_warnings:
                     st.warning(w)
             else:
-                st.success(f"✔ Tenant ID confirmed in master file")
+                st.success("✔ Tenant ID confirmed in master file")
 
             master_ok = True
 
@@ -177,7 +275,6 @@ if recon_files:
 
         st.write(f"**{len(recon_files)} file(s) loaded — {fmt_num(len(recon_all))} total recon records**")
 
-        # Tenant validation
         if tenant_col in recon_all.columns:
             recon_all[tenant_col] = recon_all[tenant_col].astype(str).str.strip()
             all_tenants = recon_all[tenant_col].dropna().unique().tolist()
@@ -186,7 +283,7 @@ if recon_files:
             if wrong_tenants:
                 st.error(
                     f"🚫 **Wrong reconciliation files detected!**\n\n"
-                    f"These tenant IDs are present in your recon files but do NOT match **{client_name}**:\n\n"
+                    f"These tenant IDs are present but do NOT match **{client_name}**:\n\n"
                     + "\n".join([f"- `{t}`" for t in wrong_tenants])
                     + f"\n\nExpected: `{expected}`\n\n"
                     f"Records from wrong tenants will be **excluded** automatically."
@@ -210,8 +307,53 @@ if recon_files:
 
 st.divider()
 
-# Step 4: Process
-st.subheader("Step 4 — Clean & Download")
+# Step 4 (optional): Append new records
+st.subheader("Step 4 — Append New Records (Optional)")
+st.caption(
+    "Upload a fresh file from the client with new records to add. "
+    "Columns will be auto-mapped to the standard format. "
+    "Tenant ID and gateway are filled in automatically."
+)
+
+append_file = st.file_uploader(
+    "New records file (optional)", type=["csv"], key="append",
+    label_visibility="collapsed"
+)
+
+append_df_mapped = None
+append_warnings = []
+
+if append_file:
+    try:
+        raw_append = read_uploaded_csv(append_file)
+        st.write(f"**{fmt_num(len(raw_append))} new records found** — mapping columns…")
+
+        append_df_mapped, append_warnings = normalize_append_file(raw_append, cfg)
+
+        if append_warnings:
+            with st.expander(f"⚠️ {len(append_warnings)} columns not found (left blank)"):
+                for w in append_warnings:
+                    st.write(f"- {w}")
+
+        # Preview
+        append_vol = eur(append_df_mapped["amount"]) if "amount" in append_df_mapped.columns else None
+        col1, col2 = st.columns(2)
+        col1.metric("New records to append", fmt_num(len(append_df_mapped)))
+        if append_vol is not None and append_vol > 0:
+            col2.metric("Append volume", fmt_eur(append_vol))
+
+        st.success(f"✔ Columns mapped — `gateway` set to `{cfg['gateway']}`, `scottyTenantId` set to `{cfg['tenant_id']}`")
+
+        with st.expander("Preview mapped columns"):
+            st.dataframe(append_df_mapped.head(5), use_container_width=True)
+
+    except Exception as e:
+        st.error(f"Could not process append file: {e}")
+
+st.divider()
+
+# Step 5: Process
+st.subheader("Step 5 — Clean & Download")
 
 process_ready = master_ok and recon_ok and master_df is not None and recon_df is not None
 
@@ -220,12 +362,11 @@ if not process_ready:
     st.button("🧹 Clean Batch", disabled=True)
 else:
     if st.button("🧹 Clean Batch", type="primary"):
-        with st.spinner("Processing..."):
+        with st.spinner("Processing…"):
             id_col = cfg["id_col"]
             state_col = cfg["recon_state_col"]
             states_to_remove = cfg["states_to_remove"]
 
-            # Validate state column
             if state_col not in recon_df.columns:
                 st.error(f"State column `{state_col}` not found in recon files.")
                 st.stop()
@@ -233,7 +374,6 @@ else:
             recon_df[state_col] = recon_df[state_col].astype(str).str.strip()
             recon_df[id_col] = recon_df[id_col].astype(str).str.strip()
 
-            # Collect IDs to remove per state
             remove_ids = set()
             state_counts = {}
             for state in states_to_remove:
@@ -244,31 +384,44 @@ else:
                 state_counts[state] = len(ids)
                 remove_ids |= ids
 
-            # Clean
             master_df[id_col] = master_df[id_col].astype(str).str.strip()
             cleaned = master_df[~master_df[id_col].isin(remove_ids)].copy()
 
-            removed_count = len(master_df) - len(cleaned)
+            # Append new records if provided
+            if append_df_mapped is not None:
+                cleaned = pd.concat([cleaned, append_df_mapped], ignore_index=True)
+
+            removed_count = len(master_df) - (len(cleaned) - (len(append_df_mapped) if append_df_mapped is not None else 0))
             original_vol = eur(master_df["amount"]) if "amount" in master_df.columns else None
-            cleaned_vol = eur(cleaned["amount"]) if "amount" in cleaned.columns else None
+            # Volume of cleaned master only (before append)
+            cleaned_master_only = master_df[~master_df[id_col].isin(remove_ids)]
+            clean_vol = eur(cleaned_master_only["amount"]) if "amount" in cleaned_master_only.columns else None
+            final_vol = eur(cleaned["amount"]) if "amount" in cleaned.columns else None
+
+            matched_removed = set(master_df[id_col]) & remove_ids
 
         # Results
         st.success("✅ Batch cleaned successfully!")
         st.divider()
 
+        base_clean_count = len(master_df) - removed_count
         col1, col2, col3 = st.columns(3)
-        col1.metric("Original", fmt_num(len(master_df)),
-                    help="Records in master batch")
+        col1.metric("Original", fmt_num(len(master_df)))
         col2.metric("Removed", fmt_num(removed_count),
                     delta=f"-{removed_count}", delta_color="inverse")
-        col3.metric("Clean", fmt_num(len(cleaned)))
+        col3.metric("Clean", fmt_num(base_clean_count))
 
-        if original_vol is not None and cleaned_vol is not None:
+        if append_df_mapped is not None:
+            st.info(f"➕ **{fmt_num(len(append_df_mapped))} new records appended** → Final total: **{fmt_num(len(cleaned))} records**")
+
+        if original_vol is not None and clean_vol is not None:
             col1b, col2b = st.columns(2)
             col1b.metric("Original Volume", fmt_eur(original_vol))
-            col2b.metric("Clean Volume", fmt_eur(cleaned_vol))
+            if append_df_mapped is not None and final_vol is not None:
+                col2b.metric("Final Volume (incl. appended)", fmt_eur(final_vol))
+            else:
+                col2b.metric("Clean Volume", fmt_eur(clean_vol))
 
-        # State breakdown
         st.markdown("**Removed by state:**")
         for state, count in state_counts.items():
             st.write(f"- `{state}`: {fmt_num(count)} records")
@@ -278,22 +431,54 @@ else:
                 f"ℹ️ {fmt_num(wrong_tenant_records)} recon records from wrong tenants were excluded before processing."
             )
 
-        # Download
+        # Downloads
         st.divider()
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe_name = client_name.lower().replace(" ", "_").replace("(", "").replace(")", "")
-        out_filename = f"{safe_name}_cleaned_{timestamp}.csv"
 
+        col_a, col_b = st.columns(2)
+
+        # Cleaned CSV
+        out_filename = f"{safe_name}_cleaned_{timestamp}.csv"
         csv_bytes = cleaned.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            label=f"⬇️ Download {out_filename}",
+        col_a.download_button(
+            label=f"⬇️ Download Cleaned CSV",
             data=csv_bytes,
             file_name=out_filename,
             mime="text/csv",
             type="primary",
+            use_container_width=True,
         )
 
-        st.caption(f"File: `{out_filename}` — {fmt_num(len(cleaned))} records, {fmt_eur(cleaned_vol) if cleaned_vol else 'N/A'}")
+        # Report CSV
+        report_filename = f"{safe_name}_report_{timestamp}.csv"
+        recon_names = [f.name for f in recon_files] if recon_files else []
+        report_bytes = make_report_csv(
+            client_name=client_name,
+            tenant_id=cfg["tenant_id"],
+            master_file_name=master_file.name,
+            recon_file_names=recon_names,
+            original_count=len(master_df),
+            removed_count=removed_count,
+            clean_count=base_clean_count,
+            original_vol=original_vol,
+            clean_vol=clean_vol,
+            state_counts=state_counts,
+            wrong_tenant_records=wrong_tenant_records,
+            removed_ids=matched_removed,
+        )
+        col_b.download_button(
+            label=f"📄 Download Report",
+            data=report_bytes,
+            file_name=report_filename,
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+        st.caption(
+            f"Cleaned: `{out_filename}` — {fmt_num(len(cleaned))} records"
+            + (f", {fmt_eur(final_vol)}" if final_vol else "")
+        )
 
 st.divider()
 st.caption("BatchClean · Paygix · All data processed in-browser, nothing stored.")
